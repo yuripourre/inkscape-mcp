@@ -108,11 +108,13 @@ Returns:
     next steps, and recovery options for failed operations.
 
 Examples:
-    # Convert bitmap to vector paths
+    # Convert bitmap to vector paths (16-color stacked trace; the source
+    # bitmap is removed so the SVG holds paths only)
     result = await inkscape_vector(
         operation="trace_image",
         input_path="bitmap.png",
-        output_path="vector.svg"
+        output_path="vector.svg",
+        params={"scans": 16, "smooth": False, "stack": True}
     )
 
     # Apply boolean union operation
@@ -461,7 +463,7 @@ async def inkscape_vector(
 
     try:
         if operation == "trace_image":
-            return await _trace_image(input_path, output_path, cli_wrapper, config)
+            return await _trace_image(input_path, output_path, cli_wrapper, config, params)
 
         elif operation == "generate_barcode_qr":
             return await _generate_barcode_qr(barcode_data, output_path, cli_wrapper, config)
@@ -634,34 +636,136 @@ async def inkscape_vector(
         ).model_dump()
 
 
-async def _trace_image(
-    input_path: str, output_path: str, cli_wrapper: Any, config: Any
-) -> dict[str, Any]:
-    """Trace bitmap image to vector paths using potrace."""
-    try:
-        # input_path is opened by _execute_actions (positional arg) and
-        # output_path is exported via --export-filename;export-do, so the
-        # action chain only needs to select the (already-open) bitmap and
-        # trace it. The old "file-open"/"selection-trace"/"file-save-as"/
-        # "file-close" action ids don't exist in modern Inkscape (1.2+).
-        actions = [
-            "select-all",
-            "object-trace",
-        ]
+TRACE_DEFAULTS: dict[str, Any] = {
+    "scans": 8,
+    "smooth": False,
+    "stack": True,
+    "remove_background": True,
+    "speckles": 2,
+    "smooth_corners": 1.0,
+    "optimize": 0.2,
+}
 
-        await cli_wrapper._execute_actions(
-            input_path=input_path,
-            actions=actions,
-            output_path=output_path,
-            timeout=config.process_timeout,
-        )
+
+def _trace_action(options: dict[str, Any] | None) -> str:
+    """Build Inkscape's ``object-trace`` action (multi-color potrace).
+
+    Inkscape 1.2+ requires the argument
+    ``{scans},{smooth},{stack},{remove_background},{speckles},{smooth_corners},{optimize}``;
+    the bare action fails with "expected argument format".
+    """
+    opts = {**TRACE_DEFAULTS, **{k: v for k, v in (options or {}).items() if k in TRACE_DEFAULTS}}
+
+    def flag(v: Any) -> str:
+        return "true" if bool(v) else "false"
+
+    return (
+        f"object-trace:{int(opts['scans'])},{flag(opts['smooth'])},{flag(opts['stack'])},"
+        f"{flag(opts['remove_background'])},{int(opts['speckles'])},"
+        f"{float(opts['smooth_corners'])},{float(opts['optimize'])}"
+    )
+
+
+def _strip_raster_images(svg_path: str) -> int:
+    """Remove every <image> element (the traced source bitmap) so the SVG holds paths only."""
+    for prefix, uri in (
+        ("", SVG_URI),
+        ("xlink", "http://www.w3.org/1999/xlink"),
+        ("inkscape", "http://www.inkscape.org/namespaces/inkscape"),
+        ("sodipodi", "http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"),
+    ):
+        ET.register_namespace(prefix, uri)
+    tree = ET.parse(svg_path)
+    root = tree.getroot()
+    removed = 0
+    for parent in list(root.iter()):
+        for child in list(parent):
+            if child.tag in (f"{{{SVG_URI}}}image", "image"):
+                parent.remove(child)
+                removed += 1
+    tree.write(svg_path, encoding="utf-8", xml_declaration=True)
+    return removed
+
+
+RASTER_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff"}
+
+
+def _wrap_raster_in_svg(image_path: str, svg_path: str) -> None:
+    """Write an SVG that embeds the bitmap at its pixel size.
+
+    Opening a PNG directly makes Inkscape (1.4, even with --batch-process) show its
+    bitmap import dialog, which waits for a click; opening an SVG that already holds
+    the image does not.
+    """
+    import base64
+    import mimetypes
+
+    from PIL import Image
+
+    with Image.open(image_path) as im:
+        width, height = im.size
+    mime = mimetypes.guess_type(image_path)[0] or "image/png"
+    data = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
+    Path(svg_path).write_text(
+        f'<svg xmlns="{SVG_URI}" xmlns:xlink="http://www.w3.org/1999/xlink" '
+        f'width="{width}" height="{height}" viewBox="0 0 {width} {height}">'
+        f'<image width="{width}" height="{height}" preserveAspectRatio="none" '
+        f'xlink:href="data:{mime};base64,{data}"/></svg>',
+        encoding="utf-8",
+    )
+
+
+async def _trace_image(
+    input_path: str,
+    output_path: str,
+    cli_wrapper: Any,
+    config: Any,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Trace a bitmap to vector paths with Inkscape's potrace (multi-color scans).
+
+    ``options`` (the tool's ``params``) may set scans, smooth, stack, remove_background,
+    speckles, smooth_corners, optimize, and keep_bitmap (default False: the source image
+    is removed, leaving only paths).
+    """
+    start = time.time()
+    try:
+        action = _trace_action(options)
+        source = input_path
+        wrapper_svg = None
+        if Path(input_path).suffix.lower() in RASTER_SUFFIXES and Path(input_path).exists():
+            wrapper_svg = str(Path(output_path).with_suffix(".source.svg"))
+            _wrap_raster_in_svg(input_path, wrapper_svg)
+            source = wrapper_svg
+        # The trace runs asynchronously inside Inkscape, so actions chained after it
+        # (such as deleting the bitmap) run first; the bitmap is removed afterwards.
+        try:
+            await cli_wrapper._execute_actions(
+                input_path=source,
+                actions=["select-all", action],
+                output_path=output_path,
+                timeout=config.process_timeout,
+            )
+        finally:
+            if wrapper_svg:
+                Path(wrapper_svg).unlink(missing_ok=True)
+
+        removed = 0
+        if not (options or {}).get("keep_bitmap") and Path(output_path).exists():
+            removed = _strip_raster_images(output_path)
 
         return VectorOperationResult(
             success=True,
             operation="trace_image",
             message=f"Traced bitmap {input_path} to vector {output_path}",
-            data={"input_path": input_path, "output_path": output_path, "method": "potrace"},
-            execution_time_ms=(time.time() - time.time()) * 1000,
+            data={
+                "input_path": input_path,
+                "output_path": output_path,
+                "method": "potrace",
+                "action": action,
+                "bitmaps_removed": removed,
+            },
+            execution_time_ms=(time.time() - start) * 1000,
         ).model_dump()
 
     except Exception as e:
@@ -670,7 +774,7 @@ async def _trace_image(
             operation="trace_image",
             message=f"Bitmap tracing failed: {e}",
             data={},
-            execution_time_ms=0,
+            execution_time_ms=(time.time() - start) * 1000,
             error=str(e),
         ).model_dump()
 

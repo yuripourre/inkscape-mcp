@@ -2,6 +2,7 @@
 Unit tests for Inkscape vector operations tool.
 """
 
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -451,3 +452,75 @@ class TestVectorOperationsIntegration:
         # Verify all operations were called
         assert mock_wrapper._execute_actions.call_count == 2  # boolean + optimize
         assert mock_wrapper._execute_command.call_count == 4  # measure (x, y, width, height)
+
+
+class TestTraceImageOptions:
+    """object-trace needs its full argument in Inkscape 1.2+; the bitmap is stripped."""
+
+    def test_trace_action_defaults(self):
+        from inkscape_mcp.tools.vector_operations import _trace_action
+
+        assert _trace_action(None) == "object-trace:8,false,true,true,2,1.0,0.2"
+
+    def test_trace_action_overrides(self):
+        from inkscape_mcp.tools.vector_operations import _trace_action
+
+        action = _trace_action(
+            {"scans": 16, "smooth": True, "remove_background": False, "bogus": 1}
+        )
+        assert action == "object-trace:16,true,true,false,2,1.0,0.2"
+
+    @pytest.mark.asyncio
+    async def test_trace_strips_bitmap(self, mock_wrapper, mock_config, tmp_path):
+        out = tmp_path / "out.svg"
+        out.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
+            '<g><image xlink:href="data:image/png;base64,AA=="/></g>'
+            '<g><path d="M0 0L1 1Z" style="fill:#fff"/></g></svg>'
+        )
+        mock_wrapper._execute_actions.return_value = ""
+
+        result = await inkscape_vector(
+            operation="trace_image",
+            input_path="in.png",
+            output_path=str(out),
+            params={"scans": 12},
+            cli_wrapper=mock_wrapper,
+            config=mock_config,
+        )
+
+        assert result["success"] is True
+        assert result["data"]["bitmaps_removed"] == 1
+        assert result["data"]["action"].startswith("object-trace:12,")
+        text = out.read_text()
+        assert "<image" not in text and "path" in text
+        actions = mock_wrapper._execute_actions.call_args.kwargs["actions"]
+        assert actions == ["select-all", result["data"]["action"]]
+
+    @pytest.mark.asyncio
+    async def test_trace_png_opens_svg_wrapper(self, mock_wrapper, mock_config, tmp_path):
+        """A PNG is opened as an SVG that embeds it, so Inkscape shows no import dialog."""
+        from PIL import Image
+
+        png = tmp_path / "in.png"
+        Image.new("RGBA", (7, 5), (255, 0, 0, 255)).save(png)
+        seen = {}
+
+        async def fake(input_path, **_kwargs):
+            text = Path(input_path).read_text()
+            seen["path"], seen["text"] = input_path, text
+            return ""
+
+        mock_wrapper._execute_actions.side_effect = fake
+        result = await inkscape_vector(
+            operation="trace_image",
+            input_path=str(png),
+            output_path=str(tmp_path / "out.svg"),
+            cli_wrapper=mock_wrapper,
+            config=mock_config,
+        )
+
+        assert result["success"] is True
+        assert seen["path"].endswith(".svg")
+        assert 'width="7"' in seen["text"] and "data:image/png;base64," in seen["text"]
+        assert not (tmp_path / "out.source.svg").exists()
