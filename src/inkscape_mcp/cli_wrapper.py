@@ -5,14 +5,88 @@ This module provides core Inkscape command-line functionality for MCP operations
 """
 
 import asyncio
+import atexit
 import itertools
 import logging
 import os
+import select
+import shutil
+import subprocess
+import sys
+import threading
 from pathlib import Path
 
 _app_id_tag_counter = itertools.count()
 
 logger = logging.getLogger(__name__)
+
+_xvfb_lock = threading.Lock()
+_xvfb_display: str | None = None
+_xvfb_failed = False
+
+
+def headless_display() -> str | None:
+    """DISPLAY of a private Xvfb server for CLI Inkscape runs, started on first use.
+
+    Inkscape's GTK start-up can map windows on the desktop (the bitmap import dialog,
+    brief flashes) even with --batch-process. On Linux every CLI run is sent to one
+    virtual X display instead, shared by the process and stopped at exit. Returns None
+    when headless mode is off (INKSCAPE_MCP_HEADLESS=0), off Linux, or when Xvfb is
+    not installed (then Inkscape uses the desktop as before).
+    """
+    global _xvfb_display, _xvfb_failed
+    if os.environ.get("INKSCAPE_MCP_HEADLESS", "1") == "0" or not sys.platform.startswith("linux"):
+        return None
+    with _xvfb_lock:
+        if _xvfb_display is not None or _xvfb_failed:
+            return _xvfb_display
+        xvfb = shutil.which("Xvfb")
+        if not xvfb:
+            _xvfb_failed = True
+            logger.warning(
+                "Xvfb not found: Inkscape runs on the desktop display (install xorg-x11-server-Xvfb / xvfb)"
+            )
+            return None
+        read_fd, write_fd = os.pipe()
+        try:
+            # -displayfd: Xvfb picks a free display number and writes it to the pipe when ready.
+            proc = subprocess.Popen(
+                [
+                    xvfb,
+                    "-displayfd",
+                    str(write_fd),
+                    "-screen",
+                    "0",
+                    "1280x1024x24",
+                    "-nolisten",
+                    "tcp",
+                ],
+                pass_fds=(write_fd,),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        finally:
+            os.close(write_fd)
+        number = b""
+        try:
+            while not number.endswith(b"\n"):
+                ready, _, _ = select.select([read_fd], [], [], 10)
+                chunk = os.read(read_fd, 16) if ready else b""
+                if not chunk:
+                    break
+                number += chunk
+        finally:
+            os.close(read_fd)
+        if not number.strip().isdigit():
+            proc.kill()
+            _xvfb_failed = True
+            logger.warning("Xvfb did not start: Inkscape runs on the desktop display")
+            return None
+        atexit.register(proc.terminate)
+        _xvfb_display = f":{number.strip().decode()}"
+        logger.info("Inkscape CLI runs headless on Xvfb display %s", _xvfb_display)
+        return _xvfb_display
 
 
 class InkscapeCliError(Exception):
@@ -421,6 +495,21 @@ class InkscapeCliWrapper:
         # POSIX: ensure UTF-8 output parsing.
         env["LANG"] = "C.UTF-8"
         env["LC_ALL"] = "C.UTF-8"
+
+        # Linux: run each CLI Inkscape without the session bus. Concurrent
+        # instances (max_concurrent_processes > 1) otherwise abort registering
+        # their GApplication ("terminate called after throwing an instance of
+        # 'Gio::DBus::Error'"), even with distinct --app-id-tag values. Without
+        # a bus each process is its own instance, so it also never forwards to
+        # an open Inkscape window. INKSCAPE_MCP_KEEP_DBUS=1 keeps the bus.
+        if sys.platform.startswith("linux") and not os.environ.get("INKSCAPE_MCP_KEEP_DBUS"):
+            env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
+
+        display = headless_display()
+        if display:
+            env["DISPLAY"] = display
+            env.pop("WAYLAND_DISPLAY", None)
+            env["GDK_BACKEND"] = "x11"
 
         return env
 
