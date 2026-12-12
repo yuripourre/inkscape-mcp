@@ -18,6 +18,12 @@ AI agents create, edit, layer, animate, and export SVG files using Inkscape. Wor
 | **Live GUI (optional)** | Open Inkscape manually + `--active-window` | Interactive editing with agent co-pilot |
 
 > **Headless by default** — no GUI needed for most operations.
+>
+> On Linux the CLI runs on a private [Xvfb](https://www.x.org/releases/current/doc/man/man1/Xvfb.1.xhtml)
+> display (started on first use, stopped at exit) and without the D-Bus session bus, so no Inkscape window
+> or import dialog ever appears on the desktop and parallel runs don't collide. Needs `Xvfb`
+> (`xorg-x11-server-Xvfb` on Fedora, `xvfb` on Debian/Ubuntu); without it Inkscape uses the desktop as before.
+> `INKSCAPE_MCP_HEADLESS=0` turns the virtual display off, `INKSCAPE_MCP_KEEP_DBUS=1` keeps the bus.
 
 ## Features
 - Create and edit SVG files (shapes, text, paths, booleans)

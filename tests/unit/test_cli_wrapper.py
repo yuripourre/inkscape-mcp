@@ -4,6 +4,7 @@ Unit tests for Inkscape CLI wrapper module.
 
 import asyncio
 import os
+import sys
 from unittest.mock import AsyncMock
 from unittest.mock import patch
 
@@ -284,3 +285,57 @@ class TestCliWrapperIntegration:
 
         assert len(results) == 3
         assert all("completed" in r for r in results)
+
+
+class TestHeadlessEnvironment:
+    """CLI runs go to a private Xvfb display and skip the session bus on Linux."""
+
+    def _wrapper(self):
+        return InkscapeCliWrapper.__new__(InkscapeCliWrapper)
+
+    def test_dbus_disabled_on_linux(self, monkeypatch):
+        from inkscape_mcp import cli_wrapper as cw
+
+        monkeypatch.setattr(cw.sys, "platform", "linux")
+        monkeypatch.setattr(cw.os, "name", "posix")
+        monkeypatch.setattr(cw, "headless_display", lambda: None)
+        monkeypatch.delenv("INKSCAPE_MCP_KEEP_DBUS", raising=False)
+        assert self._wrapper()._get_environment()["DBUS_SESSION_BUS_ADDRESS"] == "disabled:"
+
+        monkeypatch.setenv("INKSCAPE_MCP_KEEP_DBUS", "1")
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/bus")
+        assert (
+            self._wrapper()._get_environment()["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/run/bus"
+        )
+
+    def test_runs_on_xvfb_display(self, monkeypatch):
+        from inkscape_mcp import cli_wrapper as cw
+
+        monkeypatch.setattr(cw.sys, "platform", "linux")
+        monkeypatch.setattr(cw.os, "name", "posix")
+        monkeypatch.setattr(cw, "headless_display", lambda: ":42")
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("DISPLAY", ":0")
+        env = self._wrapper()._get_environment()
+        assert env["DISPLAY"] == ":42"
+        assert env["GDK_BACKEND"] == "x11"
+        assert "WAYLAND_DISPLAY" not in env
+
+    def test_headless_off(self, monkeypatch):
+        from inkscape_mcp import cli_wrapper as cw
+
+        monkeypatch.setenv("INKSCAPE_MCP_HEADLESS", "0")
+        assert cw.headless_display() is None
+
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Xvfb is Linux-only")
+    def test_starts_real_xvfb(self, monkeypatch):
+        import shutil
+
+        from inkscape_mcp import cli_wrapper as cw
+
+        if not shutil.which("Xvfb"):
+            pytest.skip("Xvfb not installed")
+        monkeypatch.delenv("INKSCAPE_MCP_HEADLESS", raising=False)
+        display = cw.headless_display()
+        assert display and display.startswith(":")
+        assert cw.headless_display() == display  # started once, reused
